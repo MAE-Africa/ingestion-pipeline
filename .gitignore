@@ -1,0 +1,34 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# test/lint caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Pandoc — not installed by pyproject.toml, must be set up locally (see
+# README Setup). Both the vendored binary and its installer are too heavy
+# for git.
+.bin/
+pandoc-*.pkg
+pandoc-*.msi
+
+# generated audio — large binaries, published to Supabase Storage, not
+# meant to live in git. Keep books/*.json (ingested content + the demo
+# sample) tracked; only audio output is excluded.
+*.mp3
+*.wav
+
+# env files
+.env
+.env.*
+
+# OS
+.DS_Store
