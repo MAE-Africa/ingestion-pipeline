@@ -1,4 +1,4 @@
-"""Orchestrates: parse epub -> BookDocument dict -> validate -> output.write().
+"""Orchestrates: parse epub -> BookDocument dict -> validate -> publish.
 
 Content-first, chapter-agnostic (see ingestion.md): builds a Section tree
 mirroring the EPUB's own nav structure at whatever depth it actually has,
@@ -51,6 +51,14 @@ def _mark_to_dict(m: Mark) -> dict:
     d: dict = {"start": m.start, "end": m.end, "kind": m.kind}
     if m.kind == "note" and m.note_ref:  # note_ref holds the resolved Note.id past resolve_notes()
         d["noteId"] = m.note_ref
+    if m.kind == "link" and m.href:
+        d["href"] = m.href
+    if m.kind == "link" and m.internal:
+        d["internal"] = True
+    if m.kind == "link" and m.section_id:
+        d["sectionId"] = m.section_id
+    if m.kind == "link" and m.fragment_id:
+        d["fragmentId"] = m.fragment_id
     return d
 
 
@@ -65,6 +73,20 @@ def _passage_to_dict(p: ExtractedPassage, passage_id: str, index: int) -> dict:
             d["src"] = p.src
         if p.caption:
             d["caption"] = p.caption
+    if p.align:
+        d["align"] = p.align
+    if p.list_level:
+        d["listLevel"] = p.list_level
+    if p.list_style:
+        d["listStyle"] = p.list_style
+    if p.list_start:
+        d["listStart"] = p.list_start
+    if p.language:
+        d["language"] = p.language
+    if p.table:
+        d["table"] = p.table
+    if p.definitions:
+        d["definitions"] = p.definitions
     return d
 
 
@@ -189,6 +211,60 @@ def _spine_content_items(opf: OpfData) -> dict[str, ManifestItem]:
     return result
 
 
+def _attach_cover_to_reading_section(
+    leaves: list[_SectionBuild], kind_by_href: dict[str, str], cover_url: str
+) -> None:
+    """Make the OPF-declared cover authoritative in its reading-flow page.
+
+    EPUBs commonly use a CSS/data-SVG proxy in the cover XHTML, which cannot
+    be copied as a zip member. The package manifest is the canonical asset;
+    this joins it back to the guide/landmark-designated cover page.
+    """
+    cover_leaves = [
+        leaf for leaf in leaves
+        if leaf.href and "cover" in (kind_by_href.get(leaf.href) or "").lower()
+    ]
+    if not cover_leaves:
+        cover_leaves = [leaf for leaf in leaves if leaf.kind == "front"][:1]
+    if not cover_leaves:
+        return
+
+    cover_section = cover_leaves[0]
+    image = next((p for p in cover_section.passages if p.type == "image"), None)
+    if image is None:
+        cover_section.passages.insert(0, ExtractedPassage(type="image", text="", src=cover_url))
+    else:
+        image.src = cover_url
+
+
+def _normalize_internal_links(leaves: list[_SectionBuild]) -> None:
+    """Resolve EPUB archive locations once into reader section destinations.
+
+    The extractor retains hrefs as normalized zip-relative paths. At this
+    layer every destination section has a stable BookDocument id, so links
+    no longer expose source filenames to the reader. External and unresolved
+    targets deliberately keep `href` as a safe fallback.
+    """
+    section_by_href = {leaf.href: leaf.id for leaf in leaves if leaf.href}
+    for source in leaves:
+        for passage in source.passages:
+            for mark in passage.marks:
+                if mark.kind != "link" or not mark.href:
+                    continue
+                href = mark.href
+                if re.match(r"^[a-z][a-z0-9+.-]*:", href, re.IGNORECASE) or href.startswith("//"):
+                    continue
+                path, _separator, fragment = href.partition("#")
+                mark.internal = True
+                mark.fragment_id = fragment or None
+                target_href = path or source.href
+                section_id = section_by_href.get(target_href)
+                if not section_id:
+                    continue
+                mark.section_id = section_id
+                mark.href = None
+
+
 def ingest_epub(epub_path: str, slug_arg: str | None = None) -> dict:
     with zipfile.ZipFile(epub_path) as zip_file:
         opf_path = find_opf_path(zip_file)
@@ -248,17 +324,20 @@ def ingest_epub(epub_path: str, slug_arg: str | None = None) -> dict:
         if not all_leaves:
             raise ValueError("No sections with text content were found in this EPUB.")
 
-        notes = resolve_notes([(b.id, b.passages) for b in all_leaves], builder.raw_notes)
-
-        all_image_passages = [p for b in all_leaves for p in b.passages if p.type == "image"]
-        assets.copy_chapter_images(zip_file, all_image_passages, slug)
-
         cover_path = ""
         if opf.cover_href:
             try:
                 cover_path = assets.copy_cover(zip_file, opf.opf_dir + opf.cover_href, slug)
             except KeyError:
                 cover_path = ""
+        if cover_path:
+            _attach_cover_to_reading_section(all_leaves, kind_by_href, cover_path)
+
+        notes = resolve_notes([(b.id, b.passages) for b in all_leaves], builder.raw_notes)
+        _normalize_internal_links(all_leaves)
+
+        all_image_passages = [p for b in all_leaves for p in b.passages if p.type == "image"]
+        assets.copy_chapter_images(zip_file, all_image_passages, slug)
 
         # Authoritative linear reading order — sorted by true spine position
         # rather than trusting nav traversal order stays in lockstep with it.
@@ -307,9 +386,9 @@ def run(epub_path: str, slug_arg: str | None = None) -> None:
     book = ingest_epub(epub_path, slug_arg)
     out_path = output.write_book_document(book)
     total_passages = _count_passages(book["sections"])
-    print(f'Ingested "{book["metadata"]["title"]}" -> {out_path}')
-    print(
-        f"  {len(book['spine'])} sections in spine, {len(book['sections'])} top-level entries, "
-        f"{total_passages} passages, {len(book['notes'])} notes"
-        + (f", cover -> {book['metadata']['cover']}" if book["metadata"]["cover"] else "")
-    )
+    print(f'Ingested "{book["metadata"]["title"]}"')
+    # print(
+    #     f"  {len(book['spine'])} sections in spine, {len(book['sections'])} top-level entries, "
+    #     f"{total_passages} passages, {len(book['notes'])} notes"
+    #     + (f", cover -> {book['metadata']['cover']}" if book["metadata"]["cover"] else "")
+    # )

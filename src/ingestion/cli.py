@@ -19,7 +19,7 @@ def ingest(
     epub_path: str,
     slug: str = typer.Option(None, help="Override the slug derived from the filename."),
 ) -> None:
-    """Parse an EPUB into content/books/<slug>.json (+ public/ assets)."""
+    """Parse an EPUB and publish the BookDocument JSON and assets to Supabase."""
     pipeline.run(epub_path, slug)
 
 

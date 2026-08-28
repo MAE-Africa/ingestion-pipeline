@@ -38,13 +38,16 @@ def resolve_notes(
     note_id_by_target: dict[str, str] = {}
 
     # Pass 1: for every pending note-ref mark, resolve its target id and
-    # materialize a Note record — skip refs whose body was never found.
+    # materialize a Note record — skip refs whose body was never found. A
+    # plain Link becomes a note only when its destination was positively
+    # harvested as a note body. This preserves ordinary short fragment links.
     for section_id, passages in section_passages:
         for passage in passages:
             for mark in passage.marks:
-                if mark.kind != "note" or not mark.note_ref:
+                href = mark.note_ref if mark.kind == "note" else mark.href if mark.kind == "link" else None
+                if not href:
                     continue
-                target_id = _target_id(mark.note_ref)
+                target_id = _target_id(href)
                 if target_id not in raw_notes or target_id in note_id_by_target:
                     continue
                 note_id = f"note-{len(notes) + 1}"
@@ -60,20 +63,22 @@ def resolve_notes(
 
     # Pass 2: rewrite marks in place. Past this point, a "note" mark's
     # note_ref field holds the resolved Note.id, not a raw href — pipeline.py
-    # writes it out as Mark.noteId when serializing. A mark whose target body
-    # was never found anywhere in the book is dropped rather than left
-    # pointing at nothing.
+    # writes it out as Mark.noteId when serializing. Explicit note markers
+    # whose target body was never found are dropped; normal links survive.
     for _section_id, passages in section_passages:
         for passage in passages:
             kept: list[Mark] = []
             for mark in passage.marks:
-                if mark.kind != "note":
+                if mark.kind not in ("note", "link"):
                     kept.append(mark)
                     continue
-                target_id = _target_id(mark.note_ref) if mark.note_ref else None
+                href = mark.note_ref if mark.kind == "note" else mark.href
+                target_id = _target_id(href) if href else None
                 resolved = note_id_by_target.get(target_id) if target_id else None
                 if resolved:
                     kept.append(Mark(start=mark.start, end=mark.end, kind="note", note_ref=resolved))
+                elif mark.kind == "link":
+                    kept.append(mark)
             passage.marks = kept
 
     return notes

@@ -1,12 +1,13 @@
-"""Copies cover and in-body chapter images out of the EPUB zip to public/,
-rewriting each image passage's `src` from a zip-internal path to the public
-path the Next app serves. Extends ingest.ts's cover-only copy to every image
-passage (reader-issues #5).
+"""Copies cover and in-body chapter images out of the EPUB zip and rewrites
+each image passage's `src` to the public Supabase Storage URL published by
+the output seam. Extends ingest.ts's cover-only copy to every image passage
+(reader-issues #5).
 """
 
 from __future__ import annotations
 
 import posixpath
+import re
 import zipfile
 
 from .. import output
@@ -30,6 +31,10 @@ def copy_chapter_images(
         if passage.type != "image" or not passage.src:
             continue
         zip_path = passage.src
+        # A passage may already point at the authoritative OPF cover, or at
+        # an embedded data URI. Neither is a zip member to copy.
+        if re.match(r"^(https?:|data:)", zip_path):
+            continue
         if zip_path in seen_by_zip_path:
             passage.src = seen_by_zip_path[zip_path]
             continue

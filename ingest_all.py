@@ -1,23 +1,29 @@
 #!/usr/bin/env python
-"""Batch-ingests every EPUB in books/ (or a given directory).
+"""Batch-ingests every EPUB in documents/pending/ and moves successes to done/.
 
 Usage (from ingestion/, with the venv active):
     python ingest_all.py
     python ingest_all.py path/to/other/dir
 
-One bad EPUB doesn't stop the rest of the batch — failures are collected and
-reported at the end, with a nonzero exit code iff any book failed.
+Every EPUB is attempted during each cycle. Successful files move to done/;
+failed files remain in pending/ for a later retry cycle.
 """
 
 from __future__ import annotations
 
 import sys
+import shutil
 from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parent
+_SRC_DIR = _REPO_ROOT / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
 
 from ingestion import pipeline
 
-_REPO_ROOT = Path(__file__).resolve().parent
-_DEFAULT_SOURCE_DIR = _REPO_ROOT / "books"
+_DEFAULT_SOURCE_DIR = _REPO_ROOT / "documents" / "pending"
+_DEFAULT_DONE_DIR = _REPO_ROOT / "documents" / "done"
 
 
 def main(source_dir: Path) -> int:
@@ -28,23 +34,31 @@ def main(source_dir: Path) -> int:
     epub_paths = sorted(p for p in source_dir.iterdir() if p.suffix.lower() == ".epub")
     if not epub_paths:
         print(f"No .epub files found in {source_dir}", file=sys.stderr)
-        return 1
+        return 0
 
-    failures: list[tuple[Path, Exception]] = []
+    _DEFAULT_DONE_DIR.mkdir(parents=True, exist_ok=True)
+    processed = 0
+    failed: list[tuple[Path, Exception]] = []
     for epub_path in epub_paths:
-        print(f"--- {epub_path.name} ---")
+        print(f"--- {epub_path.name} ---", flush=True)
         try:
             pipeline.run(str(epub_path))
-        except Exception as err:  # one bad book shouldn't abort the batch
-            failures.append((epub_path, err))
-            print(f"  FAILED: {err}", file=sys.stderr)
+            done_path = _DEFAULT_DONE_DIR / epub_path.name
+            if done_path.exists():
+                done_path.unlink()
+            shutil.move(str(epub_path), str(done_path))
+            # print(f"  moved to {done_path}", flush=True)
+            processed += 1
+        except Exception as err:
+            print(f"  FAILED: {err}", file=sys.stderr, flush=True)
+            failed.append((epub_path, err))
 
-    print(f"\n{len(epub_paths) - len(failures)}/{len(epub_paths)} ingested successfully.")
-    if failures:
-        print("Failed:", file=sys.stderr)
-        for epub_path, err in failures:
-            print(f"  {epub_path.name}: {err}", file=sys.stderr)
-    return 1 if failures else 0
+    print(
+        f"\n{processed}/{len(epub_paths)} ingested successfully; "
+        f"{len(failed)} failed and remain in pending/.",
+        flush=True,
+    )
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

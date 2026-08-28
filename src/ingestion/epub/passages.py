@@ -86,18 +86,29 @@ if _VENDORED_PANDOC.exists():
 class Mark:
     start: int
     end: int
-    kind: str  # "em" | "strong" | "note"
+    kind: str  # "em" | "strong" | "link" | "note" | other inline formatting
     note_ref: str | None = None  # raw href; resolved to a Note.id later
+    href: str | None = None  # preserved target for ordinary links
+    section_id: str | None = None  # resolved reader destination for internal links
+    fragment_id: str | None = None
+    internal: bool = False
 
 
 @dataclass
 class ExtractedPassage:
-    type: str  # "paragraph" | "heading" | "blockquote" | "image"
+    type: str  # paragraph, heading, quote, image, listItem, code, or rule
     text: str
     marks: list[Mark] = field(default_factory=list)
     level: int | None = None  # heading passages only; source h1-h6 depth
     src: str | None = None  # image passages only; zip-internal path until rewritten
     caption: str | None = None  # image passages only
+    align: str | None = None  # explicit source text alignment
+    list_level: int | None = None
+    list_style: str | None = None
+    list_start: int | None = None
+    language: str | None = None
+    table: dict | None = None
+    definitions: list[dict] | None = None
 
 
 @dataclass
@@ -109,7 +120,9 @@ class ExtractionResult:
 def _resolve_href(base_dir: str, href: str) -> str:
     if re.match(r"^(https?:|data:)", href):
         return href
-    return posixpath.normpath(posixpath.join(base_dir, href))
+    path, separator, fragment = href.partition("#")
+    resolved = posixpath.normpath(posixpath.join(base_dir, path)) if path else ""
+    return f"{resolved}{separator}{fragment}" if separator else resolved
 
 
 # --- Pandoc AST plumbing -----------------------------------------------
@@ -125,6 +138,7 @@ _TITLEPAGE_TYPE = re.compile(rb'epub:type\s*=\s*(["\'])\s*titlepage\s*\1')
 # is unaffected — only the plural "doc-endnotes" landmark role is special.
 _DOC_ENDNOTES_ROLE = re.compile(rb'role\s*=\s*(["\'])\s*doc-endnotes\s*\1')
 _ELEMENT_HINTS = NOTE_BODY_HINTS + (CAPTION_HINT,)
+_ALIGNMENT_VALUES = ("left", "center", "right", "justify")
 # epub:type="noteref" (the EPUB3-standard *reference* marker, e.g. the <sup>
 # <a> a reader clicks) contains "note" as a substring and would otherwise
 # get wrongly caught by NOTE_BODY_HINTS and promoted from inline <a> to
@@ -171,15 +185,23 @@ def _promote_marked_elements(data: bytes) -> bytes:
         if not isinstance(el.tag, str):
             continue
         tag = el.tag.lower()
-        if tag == "div" or tag in _STRUCTURAL_TAGS:
+        if tag in _STRUCTURAL_TAGS:
             continue
         epub_type = (el.get("epub:type") or "").lower()
         class_ = (el.get("class") or "").lower()
         combined = f"{epub_type} {class_}"
         if any(marker in combined for marker in _NOTE_REF_MARKERS):
             continue
-        if any(hint in combined for hint in _ELEMENT_HINTS):
+        if tag != "div" and any(hint in combined for hint in _ELEMENT_HINTS):
             el.tag = "div"
+            continue
+        style = (el.get("style") or "").lower().replace(" ", "")
+        alignment = next((value for value in _ALIGNMENT_VALUES if f"text-align:{value}" in style), None)
+        if tag == "center":
+            alignment = "center"
+        if alignment:
+            el.tag = "div"
+            el.set("class", f"{el.get('class', '')} ingestion-align-{alignment}".strip())
     return etree.tostring(root, encoding="utf-8")
 
 
@@ -297,19 +319,44 @@ def _attr_is_note_body(attr: list) -> bool:
     return any(hint in epub_type or hint in class_str for hint in NOTE_BODY_HINTS)
 
 
-def _has_nested_note_body(blocks: list) -> bool:
-    """True if any descendant Div is itself independently note-body-flagged.
-    A page's outer `<section epub:type="footnotes">` wrapping several
-    `<aside epub:type="footnote">` bodies would otherwise match
-    `_attr_is_note_body` too (its epub:type value "footnotes" contains the
-    substring "footnote") and swallow every footnote on the page into one
-    concatenated blob keyed under all of their ids. Only harvest at the
-    innermost note-body node — a wrapper with note-body children is just a
-    wrapper."""
+def _block_is_note_body(block: dict, known_note_ids: set[str]) -> bool:
+    """True when a Pandoc block is a leaf note body."""
+    t = block.get("t")
+    if t == "Plain":
+        return _plain_note_body_id(block, known_note_ids) is not None
+    if t == "Para":
+        return _plain_note_body_id(block, known_note_ids) is not None or _para_note_body_id(block["c"]) is not None
+    if t == "Div":
+        attr, inner_blocks = block["c"]
+        return _attr_is_note_body(attr) and not _has_nested_note_body(inner_blocks, known_note_ids)
+    return False
+
+
+def _has_nested_note_body(blocks: list, known_note_ids: set[str]) -> bool:
+    """True if any descendant block is itself a note body.
+
+    This keeps note-section wrappers such as `<section epub:type="footnotes">`
+    from being mistaken for one giant note when their actual note bodies live
+    in nested `li`/`aside` children. Only leaf note bodies are harvested; note
+    containers are recursed through instead."""
     for b in blocks:
-        if b.get("t") == "Div":
-            attr, inner = b["c"]
-            if _attr_is_note_body(attr) or _has_nested_note_body(inner):
+        if _block_is_note_body(b, known_note_ids):
+            return True
+        t = b.get("t")
+        if t == "Div":
+            _attr, inner = b["c"]
+            if _has_nested_note_body(inner, known_note_ids):
+                return True
+        elif t == "OrderedList":
+            for item_blocks in b["c"][1]:
+                if _has_nested_note_body(item_blocks, known_note_ids):
+                    return True
+        elif t == "BulletList":
+            for item_blocks in b["c"]:
+                if _has_nested_note_body(item_blocks, known_note_ids):
+                    return True
+        elif t == "Figure":
+            if _has_nested_note_body(b["c"][2], known_note_ids):
                 return True
     return False
 
@@ -321,12 +368,19 @@ def _attr_is_caption(attr: list) -> bool:
     return CAPTION_HINT in epub_type or CAPTION_HINT in class_str
 
 
+def _attr_alignment(attr: list) -> str | None:
+    classes = attr[1]
+    return next((value for value in _ALIGNMENT_VALUES if f"ingestion-align-{value}" in classes), None)
+
+
 def _is_note_ref(attr: list, href: str | None, text_len: int) -> bool:
     _id, classes, kvs = attr
     epub_type = next((v for k, v in kvs if k.lower() == "epub:type"), "").lower()
-    if "noteref" in epub_type or "noteref" in " ".join(classes).lower():
-        return True
-    return bool(href) and "#" in href and text_len <= 4
+    role = next((v for k, v in kvs if k.lower() == "role"), "").lower()
+    # A fragment and a short marker are not enough: they are also the normal
+    # shape of a cross-reference such as "2.6". Unlabelled legacy references
+    # are upgraded later only if their target is actually harvested as a note.
+    return "noteref" in epub_type or "noteref" in " ".join(classes).lower() or "doc-noteref" in role
 
 
 def _find_link_in_inlines(inlines: list):
@@ -349,7 +403,8 @@ class _InlineWalker:
     and re-bases the marks onto the trimmed string.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, chapter_dir: str = "") -> None:
+        self._chapter_dir = chapter_dir
         self._chunks: list[str] = []
         self._marks: list[Mark] = []
         # Set while walking inside a Superscript that already claimed a
@@ -392,15 +447,21 @@ class _InlineWalker:
                 if end > start:
                     self._marks.append(Mark(start=start, end=end, kind="note", note_ref=href))
             else:
+                start = self._length()
                 self.walk_list(c)
+                end = self._length()
+                if end > start:
+                    self._marks.append(Mark(start=start, end=end, kind="sup"))
         elif t == "Link":
             attr, inlines, target = c
-            href = target[0]
+            href = _resolve_href(self._chapter_dir, target[0])
             start = self._length()
             self.walk_list(inlines)
             end = self._length()
             if not self._suppress_link_note and end > start and _is_note_ref(attr, href, end - start):
                 self._marks.append(Mark(start=start, end=end, kind="note", note_ref=href))
+            elif end > start:
+                self._marks.append(Mark(start=start, end=end, kind="link", href=href))
         elif t in ("Emph", "Strong"):
             start = self._length()
             self.walk_list(c)
@@ -409,7 +470,14 @@ class _InlineWalker:
                 self._marks.append(Mark(start=start, end=end, kind="em" if t == "Emph" else "strong"))
         elif t == "Span":
             self.walk_list(c[1])
-        elif t in ("Underline", "SmallCaps", "Strikeout", "Subscript"):
+        elif t in ("Underline", "Strikeout", "Subscript"):
+            start = self._length()
+            self.walk_list(c)
+            end = self._length()
+            if end > start:
+                kind = {"Underline": "underline", "Strikeout": "strike", "Subscript": "sub"}[t]
+                self._marks.append(Mark(start=start, end=end, kind=kind))
+        elif t == "SmallCaps":
             self.walk_list(c)
         elif t == "Quoted":
             self.walk_list(c[1])
@@ -434,6 +502,10 @@ class _InlineWalker:
                     end=min(len(trimmed), end),
                     kind=m.kind,
                     note_ref=m.note_ref,
+                    href=m.href,
+                    section_id=m.section_id,
+                    fragment_id=m.fragment_id,
+                    internal=m.internal,
                 )
             )
         return trimmed, marks
@@ -569,8 +641,32 @@ def _plain_note_body_id(block: dict, known_note_ids: set[str]) -> str | None:
     return None
 
 
+def _para_note_body_id(inlines: list) -> str | None:
+    """Back-matter note entries usually start with a direct anchor/link that
+    carries the stable note id (e.g. `Introfnr1`), followed by the note text.
+    Those paragraphs are the leaf note bodies we want to capture individually."""
+    for node in inlines:
+        t = node.get("t")
+        if t in ("Space", "SoftBreak", "LineBreak"):
+            continue
+        if t != "Link":
+            return None
+        attr, _text_inlines, _target = node["c"]
+        link_id = attr[0]
+        if link_id:
+            return link_id
+        return None
+    return None
+
+
 def _walk_list_items(
-    items: list, chapter_dir: str, out: ExtractionResult, known_note_ids: set[str]
+    items: list,
+    chapter_dir: str,
+    out: ExtractionResult,
+    known_note_ids: set[str],
+    list_level: int,
+    list_style: str,
+    list_start: int | None = None,
 ) -> None:
     """A bare `<li>` itself was never one of the old lxml walker's BLOCK_TAGS
     either, but that walker's fallback ("an unrecognized tag is just
@@ -588,10 +684,63 @@ def _walk_list_items(
                 out.raw_notes[note_id] = _all_text(b)
             else:
                 remaining_blocks.append(b)
-        _walk_blocks(remaining_blocks, chapter_dir, out, known_note_ids)
+        _walk_blocks(
+            remaining_blocks,
+            chapter_dir,
+            out,
+            known_note_ids,
+            list_level=list_level,
+            list_style=list_style,
+            list_start=list_start if item_blocks is items[0] else None,
+        )
 
 
-def _walk_blocks(blocks: list, chapter_dir: str, out: ExtractionResult, known_note_ids: set[str]) -> None:
+def _table_cell(cell: list) -> dict:
+    _attr, alignment, rowspan, colspan, blocks = cell
+    alignment_name = alignment.get("t", "").removeprefix("Align").lower()
+    result: dict = {"text": _all_text(blocks)}
+    if alignment_name and alignment_name != "default":
+        result["align"] = alignment_name
+    if rowspan != 1:
+        result["rowspan"] = rowspan
+    if colspan != 1:
+        result["colspan"] = colspan
+    return result
+
+
+def _table_rows(rows: list) -> list[list[dict]]:
+    # Pandoc rows are Attr + a list of cells. Cell content remains a list of
+    # blocks, so this keeps the publisher's row/cell boundaries intact.
+    return [[_table_cell(cell) for cell in row[1]] for row in rows]
+
+
+def _table_from_block(c: list) -> dict:
+    _attr, caption, _columns, head, bodies, foot = c
+    result: dict = {"rows": []}
+    caption_text = _all_text(caption[1])
+    if caption_text:
+        result["caption"] = caption_text
+    header_rows = _table_rows(head[1])
+    if header_rows:
+        result["header"] = header_rows
+    for _body_attr, _row_head_columns, _head_rows, body_rows in bodies:
+        result["rows"].extend(_table_rows(body_rows))
+    footer_rows = _table_rows(foot[1])
+    if footer_rows:
+        result["footer"] = footer_rows
+    return result
+
+
+def _walk_blocks(
+    blocks: list,
+    chapter_dir: str,
+    out: ExtractionResult,
+    known_note_ids: set[str],
+    align: str | None = None,
+    list_level: int | None = None,
+    list_style: str | None = None,
+    list_start: int | None = None,
+) -> None:
     i = 0
     n = len(blocks)
     while i < n:
@@ -601,6 +750,8 @@ def _walk_blocks(blocks: list, chapter_dir: str, out: ExtractionResult, known_no
 
         if t in ("Para", "Plain"):
             note_id = _plain_note_body_id(block, known_note_ids)
+            if not note_id and t == "Para":
+                note_id = _para_note_body_id(c)
             if note_id:
                 out.raw_notes[note_id] = _all_text(c)
                 i += 1
@@ -610,30 +761,33 @@ def _walk_blocks(blocks: list, chapter_dir: str, out: ExtractionResult, known_no
                 image = _image_from_node(img, chapter_dir)
                 i += 1 + _maybe_absorb_caption(image, blocks, i, out)
                 continue
-            walker = _InlineWalker()
+            walker = _InlineWalker(chapter_dir)
             walker.walk_list(c)
             text, marks = walker.result()
             if text:
-                out.passages.append(ExtractedPassage(type="paragraph", text=text, marks=marks))
+                out.passages.append(ExtractedPassage(
+                    type="listItem" if list_style else "paragraph", text=text, marks=marks, align=align,
+                    list_level=list_level, list_style=list_style, list_start=list_start,
+                ))
             i += 1
 
         elif t == "Header":
             level, _attr, inlines = c
-            walker = _InlineWalker()
+            walker = _InlineWalker(chapter_dir)
             walker.walk_list(inlines)
             text, marks = walker.result()
             if text:
                 out.passages.append(
-                    ExtractedPassage(type="heading", text=text, marks=marks, level=level)
+                    ExtractedPassage(type="heading", text=text, marks=marks, level=level, align=align)
                 )
             i += 1
 
         elif t == "BlockQuote":
-            walker = _InlineWalker()
+            walker = _InlineWalker(chapter_dir)
             _walk_inline_from_blocks(c, walker)
             text, marks = walker.result()
             if text:
-                out.passages.append(ExtractedPassage(type="blockquote", text=text, marks=marks))
+                out.passages.append(ExtractedPassage(type="blockquote", text=text, marks=marks, align=align))
             i += 1
 
         elif t == "Figure":
@@ -641,12 +795,12 @@ def _walk_blocks(blocks: list, chapter_dir: str, out: ExtractionResult, known_no
             if image is not None:
                 i += 1 + _maybe_absorb_caption(image, blocks, i, out)
                 continue
-            _walk_blocks(c[2], chapter_dir, out, known_note_ids)
+            _walk_blocks(c[2], chapter_dir, out, known_note_ids, align, list_level, list_style, list_start)
             i += 1
 
         elif t == "Div":
             attr, inner_blocks = c
-            if _attr_is_note_body(attr) and not _has_nested_note_body(inner_blocks):
+            if _attr_is_note_body(attr) and not _has_nested_note_body(inner_blocks, known_note_ids):
                 body_text = _all_text(inner_blocks)
                 note_ids = [attr[0]] + _collect_ids(inner_blocks)
                 for note_id in note_ids:
@@ -666,22 +820,54 @@ def _walk_blocks(blocks: list, chapter_dir: str, out: ExtractionResult, known_no
                 image = _image_from_node(img, chapter_dir)
                 i += 1 + _maybe_absorb_caption(image, blocks, i, out)
                 continue
-            _walk_blocks(inner_blocks, chapter_dir, out, known_note_ids)
+            _walk_blocks(inner_blocks, chapter_dir, out, known_note_ids, _attr_alignment(attr) or align, list_level, list_style, list_start)
             i += 1
 
         elif t == "OrderedList":
-            _walk_list_items(c[1], chapter_dir, out, known_note_ids)
+            attrs, items = c
+            start = attrs[0] if attrs[0] != 1 else None
+            _walk_list_items(items, chapter_dir, out, known_note_ids, (list_level or 0) + 1, "ordered", start)
             i += 1
 
         elif t == "BulletList":
-            _walk_list_items(c, chapter_dir, out, known_note_ids)
+            _walk_list_items(c, chapter_dir, out, known_note_ids, (list_level or 0) + 1, "unordered")
+            i += 1
+
+        elif t == "CodeBlock":
+            attr, code = c
+            classes = attr[1]
+            language = next(
+                (name.removeprefix("language-") for name in classes if name.startswith("language-")),
+                next((name for name in classes if name not in ("sourceCode",)), None),
+            )
+            out.passages.append(ExtractedPassage(type="code", text=code, language=language))
+            i += 1
+
+        elif t == "HorizontalRule":
+            out.passages.append(ExtractedPassage(type="horizontalRule", text=""))
+            i += 1
+
+        elif t == "Table":
+            table = _table_from_block(c)
+            text = " ".join(cell["text"] for row in table["rows"] for cell in row)
+            out.passages.append(ExtractedPassage(type="table", text=text, table=table))
+            i += 1
+
+        elif t == "DefinitionList":
+            definitions = [
+                {"term": _all_text(term), "definitions": [_all_text(blocks) for blocks in entries]}
+                for term, entries in c
+            ]
+            text = " ".join(
+                f"{entry['term']} {' '.join(entry['definitions'])}".strip() for entry in definitions
+            )
+            out.passages.append(ExtractedPassage(type="definitionList", text=text, definitions=definitions))
             i += 1
 
         else:
-            # RawBlock, HorizontalRule, CodeBlock, Table, DefinitionList,
-            # LineBlock: not part of this reader's content model yet — same
-            # as the old walker, which had no handling for any of these and
-            # silently produced no passages for them.
+            # Tables, definition lists and line blocks still need a dedicated
+            # structured representation; never pretend their flattened text
+            # is ordinary prose.
             i += 1
 
 

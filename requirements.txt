@@ -1,0 +1,8 @@
+jsonschema>=4.23
+pydantic>=2.9
+lxml>=5.3
+python-decouple>=3.8
+supabase>=2.10
+typer>=0.13
+pypandoc>=1.13
+Pillow>=10.0
