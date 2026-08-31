@@ -89,16 +89,20 @@ The `materials` row must be upserted with the published metadata and storage ref
 
 ## Current Code Shape
 
-The current EPUB pipeline already:
+EPUB parsing lives in `src/ingestion/epubparser/` (html5lib-based, no pandoc):
 
-- finds the OPF package document,
-- parses metadata, nav, spine, notes, and passages,
-- extracts cover and body images,
-- validates the assembled `BookDocument` against `schema/book-document.schema.json`.
+- `package.py` — container.xml + OPF: metadata, manifest, spine, guide, cover.
+- `toc.py` — EPUB3 nav / NCX fallback into a fragment-aware TOC tree; landmarks/guide kinds.
+- `css.py` — stylesheet class semantics (italic/bold) for Calibre-style markup.
+- `content.py` — one HTML5 parse per spine file, walked directly into structured passages plus an anchor map.
+- `notes.py` / `document.py` — file-scoped note resolution and TOC-driven section assembly (fragment splitting, invariant checks, schema validation).
 
-The current `output.py` seam publishes directly to Supabase Storage and `public.materials`.
+`publish.py` owns the Supabase seam (validate-first ordering, `Storage`
+protocol with a local-directory backend for `--dry-run`), and `ingest.py`
+orchestrates parse -> publish. The retired pandoc pipeline is archived under
+`legacy/` for reference.
 
 ## Development Notes
 
-- `pandoc` is still required for EPUB passage extraction.
-- The Supabase Python client and any supporting database/storage libraries will be added during the publish refactor.
+- No external binaries are required; parsing is pure Python (`html5lib`, `lxml`).
+- `ingestion ingest <book.epub> --dry-run <dir>` publishes the full layout to a local directory instead of Supabase.

@@ -6,7 +6,7 @@
   "type": "object",
   "required": ["schemaVersion", "id", "slug", "metadata", "narrators", "sections", "spine"],
   "properties": {
-    "schemaVersion": { "const": 3 },
+    "schemaVersion": { "enum": [3, 4], "description": "4 adds optional TableCell.marks; 3 documents remain valid." },
     "id": { "type": "string" },
     "slug": { "type": "string" },
     "metadata": { "$ref": "#/$defs/BookMetadata" },
@@ -104,7 +104,8 @@
         "text": { "type": "string" },
         "rowspan": { "type": "integer", "minimum": 1 },
         "colspan": { "type": "integer", "minimum": 1 },
-        "align": { "enum": ["left", "center", "right", "justify"] }
+        "align": { "enum": ["left", "center", "right", "justify"] },
+        "marks": { "type": "array", "items": { "$ref": "#/$defs/Mark" }, "description": "schemaVersion >= 4: inline formatting/note refs within the cell, offsets into `text`." }
       }
     },
     "Table": {

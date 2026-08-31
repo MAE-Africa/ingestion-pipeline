@@ -20,7 +20,7 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from ingestion import pipeline
+from ingestion import ingest
 
 _DEFAULT_SOURCE_DIR = _REPO_ROOT / "documents" / "pending"
 _DEFAULT_DONE_DIR = _REPO_ROOT / "documents" / "done"
@@ -42,7 +42,7 @@ def main(source_dir: Path) -> int:
     for epub_path in epub_paths:
         print(f"--- {epub_path.name} ---", flush=True)
         try:
-            pipeline.run(str(epub_path))
+            ingest.run(str(epub_path))
             done_path = _DEFAULT_DONE_DIR / epub_path.name
             if done_path.exists():
                 done_path.unlink()

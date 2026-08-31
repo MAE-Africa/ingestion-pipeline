@@ -21,6 +21,7 @@ from .epub.nav import TocNode, classify_kind, parse_landmarks, parse_toc_tree
 from .epub.notes import Mark, resolve_notes
 from .epub.opf import ManifestItem, OpfData, parse_opf
 from .epub.passages import ExtractedPassage, extract_passages
+from .epub.styles import StyleClasses, parse_style_classes
 
 _COMBINING_MARKS = re.compile(r"[̀-ͯ]")
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
@@ -120,11 +121,13 @@ class _Builder:
         spine_items: dict[str, ManifestItem],
         opf_dir: str,
         kind_by_href: dict[str, str],
+        style_classes: StyleClasses | None = None,
     ) -> None:
         self._zip = zip_file
         self._spine_items = spine_items
         self._opf_dir = opf_dir
         self._kind_by_href = kind_by_href
+        self._style_classes = style_classes
         self._counter = 0
         self.raw_notes: dict[str, str] = {}
 
@@ -140,7 +143,7 @@ class _Builder:
         except KeyError:
             return [], False
         section_dir = posixpath.dirname(full_path) + "/" if "/" in full_path else ""
-        extracted = extract_passages(html_bytes, section_dir)
+        extracted = extract_passages(html_bytes, section_dir, self._style_classes)
         self.raw_notes.update(extracted.raw_notes)
         return extracted.passages, bool(extracted.raw_notes)
 
@@ -293,7 +296,8 @@ def ingest_epub(epub_path: str, slug_arg: str | None = None) -> dict:
             if anchor:
                 top_level_by_anchor.setdefault(anchor, []).append(node)
 
-        builder = _Builder(zip_file, spine_items, opf.opf_dir, kind_by_href)
+        style_classes = parse_style_classes(zip_file, opf.manifest, opf.opf_dir)
+        builder = _Builder(zip_file, spine_items, opf.opf_dir, kind_by_href, style_classes)
         sections: list[_SectionBuild] = []
         for href in spine_items:
             if href in top_level_by_anchor:

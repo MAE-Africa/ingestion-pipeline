@@ -1,4 +1,5 @@
-"""Splits a chapter's XHTML body into paragraph/heading/blockquote/image passages.
+"""Splits a chapter's XHTML body into structured passages (paragraph, heading,
+blockquote, image, list item, code, table, definition list, rule).
 
 Extraction runs through Pandoc (`pypandoc` -> a locally vendored `pandoc`
 binary, see `_VENDORED_PANDOC`) instead of hand-walking the raw XHTML with
@@ -70,6 +71,7 @@ from lxml import etree
 from lxml import html as lxml_html
 
 from ._html import collapse_ws
+from .styles import StyleClasses
 
 NOTE_BODY_HINTS = ("footnote", "endnote", "note")
 CAPTION_HINT = "caption"
@@ -152,7 +154,28 @@ _NOTE_REF_MARKERS = ("noteref", "footnoteref", "endnoteref", "fnref")
 # <div> as direct content of <ol>, which isn't valid list content; pandoc's
 # HTML reader then silently drops the entire list rather than recovering.
 # These are left untouched and picked up via `_scan_note_body_ids` instead.
-_STRUCTURAL_TAGS = {"li", "td", "th", "tr", "dt", "dd"}
+# The table-family tags are here for the same reason in the other direction:
+# a `<table class="notes">` or `<table style="text-align:center">` retagged
+# to <div> stops being a table at all.
+_STRUCTURAL_TAGS = {
+    "li", "td", "th", "tr", "dt", "dd",
+    "table", "thead", "tbody", "tfoot", "caption", "colgroup", "col",
+}
+
+# What each table-context element may directly contain. Anything else found
+# there (most commonly a Calibre `<a id="filepos...">` anchor dropped between
+# two `<tr>`s at an arbitrary byte offset) is invalid table content; a
+# browser recovers by foster-parenting it out in front of the table, but
+# pandoc's HTML reader gives up on the whole table instead and dumps its
+# cells as loose Plain blocks — verified against pandoc 3.10 with Kicking
+# Away the Ladder's Tables 3.1/3.5, which both vanished for exactly this.
+_TABLE_ALLOWED_CHILDREN = {
+    "table": {"caption", "colgroup", "col", "thead", "tbody", "tfoot", "tr"},
+    "thead": {"tr"},
+    "tbody": {"tr"},
+    "tfoot": {"tr"},
+    "tr": {"td", "th"},
+}
 
 # EPUB content documents are required to be UTF-8 (or UTF-16, always
 # self-declared via BOM/XML decl) per the OCF spec. Some real-world books
@@ -170,17 +193,99 @@ _STRUCTURAL_TAGS = {"li", "td", "th", "tr", "dt", "dd"}
 _HTML_PARSER = lxml_html.HTMLParser(encoding="utf-8")
 
 
-def _promote_marked_elements(data: bytes) -> bytes:
+def _foster_parent_table_strays(root) -> None:
+    """Relocates any node that is invalid direct content of a
+    table/thead/tbody/tfoot/tr to just before its `<table>` — the same
+    recovery a browser's foster-parenting performs — so pandoc parses the
+    table instead of abandoning it (see `_TABLE_ALLOWED_CHILDREN`). Moved
+    anchors keep their ids, so internal-link fragments targeting them still
+    resolve; stray bare text is wrapped in a `<p>` to survive serialization.
+    Cell (`td`/`th`) content is unconstrained and never touched."""
+    for table in root.iter("table"):
+        parent = table.getparent()
+        if parent is None:
+            continue
+        strays: list = []
+
+        def scan(el) -> None:
+            allowed = _TABLE_ALLOWED_CHILDREN[el.tag]
+            if el.text and el.text.strip():
+                strays.append(el.text)
+            el.text = None
+            for child in list(el):
+                tag = child.tag.lower() if isinstance(child.tag, str) else None
+                tail, child.tail = child.tail, None
+                if tag in allowed:
+                    if tag in _TABLE_ALLOWED_CHILDREN:
+                        scan(child)
+                elif tag is None:  # comment/PI — safe to discard outright
+                    el.remove(child)
+                else:
+                    el.remove(child)
+                    strays.append(child)
+                if tail and tail.strip():
+                    strays.append(tail)
+
+        scan(table)
+        insert_at = parent.index(table)
+        for stray in strays:
+            if isinstance(stray, str):
+                p = lxml_html.Element("p")
+                p.text = stray
+                stray = p
+            parent.insert(insert_at, stray)
+            insert_at += 1
+
+
+def _retag_emphasis_span(el, style_classes: StyleClasses | None) -> bool:
+    """Rewrites a class/style-emphasized `<span>` to semantic `<i>`/`<b>` so
+    pandoc surfaces it as Emph/Strong instead of a transparent Span — the
+    only way Calibre-style emphasis (`.calibre2 { font-style: italic }`)
+    survives into marks and the table-header heuristic. Spans carrying an id
+    are left alone: pandoc keeps ids only on Span, and note-body recognition
+    (`_plain_note_body_id`) depends on them."""
+    if el.get("id"):
+        return False
+    classes = set((el.get("class") or "").split())
+    style = (el.get("style") or "").lower().replace(" ", "")
+    italic = "font-style:italic" in style or "font-style:oblique" in style
+    bold = "font-weight:bold" in style or bool(re.search(r"font-weight:[6-9]00", style))
+    if style_classes is not None:
+        italic = italic or bool(classes & style_classes.italic)
+        bold = bold or bool(classes & style_classes.bold)
+    if not italic and not bold:
+        return False
+    el.tag = "i" if italic else "b"
+    if italic and bold:
+        inner = lxml_html.Element("b")
+        inner.text = el.text
+        el.text = None
+        for child in list(el):
+            el.remove(child)
+            inner.append(child)
+        el.append(inner)
+    return True
+
+
+def _promote_marked_elements(data: bytes, style_classes: StyleClasses | None = None) -> bytes:
     """Retags any element whose own epub:type/class looks like a note body
     or caption to `<div>`, keeping every attribute — see the module
     docstring for why (Pandoc discards id/class/epub:type on Para/Plain,
     which is what a bare `<p class="note2ab">` or `<p class="fcaption">`
-    becomes). Best-effort: an unparseable fragment is passed through
-    unchanged rather than failing the whole chapter's extraction."""
+    becomes). Also repairs invalid table content via
+    `_foster_parent_table_strays` and resolves class-styled emphasis spans
+    via `_retag_emphasis_span`. Best-effort: an unparseable fragment is
+    passed through unchanged rather than failing the whole chapter's
+    extraction."""
     try:
         root = lxml_html.fromstring(data, parser=_HTML_PARSER)
     except etree.XMLSyntaxError:
         return data
+    if style_classes is not None:
+        inline_css = [s.text for s in root.iter("style") if s.text]
+        if inline_css:
+            style_classes = style_classes.merged_with_inline(inline_css)
+    _foster_parent_table_strays(root)
     for el in root.iter():
         if not isinstance(el.tag, str):
             continue
@@ -194,6 +299,8 @@ def _promote_marked_elements(data: bytes) -> bytes:
             continue
         if tag != "div" and any(hint in combined for hint in _ELEMENT_HINTS):
             el.tag = "div"
+            continue
+        if tag == "span" and _retag_emphasis_span(el, style_classes):
             continue
         style = (el.get("style") or "").lower().replace(" ", "")
         alignment = next((value for value in _ALIGNMENT_VALUES if f"text-align:{value}" in style), None)
@@ -231,7 +338,9 @@ def _scan_note_body_ids(data: bytes) -> set[str]:
     return ids
 
 
-def _convert_to_pandoc_ast(body_html: bytes | str) -> tuple[dict, set[str]]:
+def _convert_to_pandoc_ast(
+    body_html: bytes | str, style_classes: StyleClasses | None = None
+) -> tuple[dict, set[str]]:
     data = body_html.encode("utf-8") if isinstance(body_html, str) else body_html
     known_note_ids = _scan_note_body_ids(data)
     # Pandoc's HTML reader silently drops the entire contents of any element
@@ -246,7 +355,7 @@ def _convert_to_pandoc_ast(body_html: bytes | str) -> tuple[dict, set[str]]:
     # ever sees it rather than losing that page's passages outright.
     data = _TITLEPAGE_TYPE.sub(b'epub:type="frontmatter"', data)
     data = _DOC_ENDNOTES_ROLE.sub(b'role="doc-endnotes-region"', data)
-    data = _promote_marked_elements(data)
+    data = _promote_marked_elements(data, style_classes)
     with tempfile.NamedTemporaryFile(suffix=".xhtml", delete=False) as tmp:
         tmp.write(data)
         tmp_path = tmp.name
@@ -695,10 +804,18 @@ def _walk_list_items(
         )
 
 
+def _cell_text(blocks) -> str:
+    # Calibre pads cells with runs of literal NBSPs ("\xa0\xa0\xa0Country") as
+    # fake column spacing; they are layout residue, not content, so cell text
+    # normalizes them to plain spaces and trims — unlike prose passages,
+    # where an NBSP can be genuinely meaningful (e.g. French punctuation).
+    return collapse_ws(_all_text(blocks).replace("\xa0", " ")).strip()
+
+
 def _table_cell(cell: list) -> dict:
     _attr, alignment, rowspan, colspan, blocks = cell
     alignment_name = alignment.get("t", "").removeprefix("Align").lower()
-    result: dict = {"text": _all_text(blocks)}
+    result: dict = {"text": _cell_text(blocks)}
     if alignment_name and alignment_name != "default":
         result["align"] = alignment_name
     if rowspan != 1:
@@ -714,21 +831,166 @@ def _table_rows(rows: list) -> list[list[dict]]:
     return [[_table_cell(cell) for cell in row[1]] for row in rows]
 
 
+def _emphasized_text(node) -> str:
+    """Text that lives under a Strong/Emph anywhere in `node` — compared
+    against the total text to decide whether a cell is entirely bold/italic."""
+    parts: list[str] = []
+
+    def visit(n) -> None:
+        if isinstance(n, dict):
+            t = n.get("t")
+            if t in ("Strong", "Emph"):
+                parts.append(_all_text(n["c"]))
+                return
+            if t == "Superscript":  # footnote markers aren't header content
+                return
+            c = n.get("c")
+            if isinstance(c, list):
+                for item in c:
+                    visit(item)
+        elif isinstance(n, list):
+            for item in n:
+                visit(item)
+
+    visit(node)
+    return "".join(parts)
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"[\s\xa0]+", "", text)
+
+
+def _row_is_emphasized_header(row: list) -> bool:
+    """True when every non-empty cell's text sits entirely inside bold/italic
+    formatting (ignoring superscript note markers) — the common convention
+    for a header row in EPUBs that never use `<thead>`/`<th>` (Calibre/PDF
+    conversions style header cells with nested bold/italic spans instead)."""
+    saw_text = False
+    for cell in row[1]:
+        blocks = cell[4]
+        total = _squash(_all_text(blocks))
+        if not total:
+            continue
+        saw_text = True
+        emphasized = _squash(_emphasized_text(blocks))
+        if emphasized != total:
+            return False
+    return saw_text
+
+
 def _table_from_block(c: list) -> dict:
     _attr, caption, _columns, head, bodies, foot = c
     result: dict = {"rows": []}
-    caption_text = _all_text(caption[1])
+    caption_text = collapse_ws(_all_text(caption[1]).replace("\xa0", " ")).strip()
     if caption_text:
         result["caption"] = caption_text
     header_rows = _table_rows(head[1])
+    for _body_attr, _row_head_columns, _head_rows, body_rows in bodies:
+        # A first body row styled entirely bold/italic is a header the source
+        # just never marked up as one — promote it so the reader can render
+        # (and screen readers can announce) real column headers. Requiring a
+        # non-emphasized second row keeps an entirely-bold table from losing
+        # its first data row to a false promotion.
+        if (
+            not header_rows
+            and len(body_rows) >= 2
+            and _row_is_emphasized_header(body_rows[0])
+            and not _row_is_emphasized_header(body_rows[1])
+        ):
+            header_rows = _table_rows(body_rows[:1])
+            body_rows = body_rows[1:]
+        result["rows"].extend(_table_rows(body_rows))
     if header_rows:
         result["header"] = header_rows
-    for _body_attr, _row_head_columns, _head_rows, body_rows in bodies:
-        result["rows"].extend(_table_rows(body_rows))
     footer_rows = _table_rows(foot[1])
     if footer_rows:
         result["footer"] = footer_rows
     return result
+
+
+def _table_attr_is_presentation(attr: list) -> bool:
+    """role="presentation"/"none" declares a layout table — its grid is
+    visual arrangement, not data, so it must not render as a data table."""
+    _id, _classes, kvs = attr
+    role = next((v for k, v in kvs if k.lower() == "role"), "").lower()
+    return role in ("presentation", "none")
+
+
+# A bare "Table 3.1" / "Table A-2" / "Table XI" label paragraph.
+_TABLE_LABEL = re.compile(r"^table\s+[a-z0-9]{1,4}([.\-–][a-z0-9]{1,4})*\s*$", re.IGNORECASE)
+# A one-paragraph labeled caption: "Table 3.1. Introduction of ..." etc.
+_TABLE_LABELED_CAPTION = re.compile(r"^table\s+[a-z0-9]{1,4}([.\-–][a-z0-9]{1,4})*[\s.:–—-]+\S", re.IGNORECASE)
+_MAX_CAPTION_LEN = 160
+
+
+def _absorb_preceding_caption(out: ExtractionResult, table: dict) -> None:
+    """Claims a "Table N" label immediately preceding the table as its
+    caption. Two shapes cover the common conventions: a single labeled
+    paragraph ("Table 3.1. Introduction of ..."), or a bare label paragraph
+    followed by a short title paragraph — Calibre emits the latter as two
+    `<p>`s right before the `<table>`. Absorbed paragraphs move into
+    `table["caption"]` rather than staying behind as orphaned prose."""
+    if table.get("caption"):
+        return
+    p = out.passages
+    if not p or p[-1].type != "paragraph":
+        return
+    last = p[-1].text
+    if _TABLE_LABEL.match(last):
+        table["caption"] = last
+        p.pop()
+    elif (
+        len(p) >= 2
+        and p[-2].type == "paragraph"
+        and _TABLE_LABEL.match(p[-2].text)
+        and len(last) <= _MAX_CAPTION_LEN
+    ):
+        table["caption"] = f"{p[-2].text.rstrip('.')}. {last}"
+        del p[-2:]
+    elif _TABLE_LABELED_CAPTION.match(last) and len(last) <= _MAX_CAPTION_LEN:
+        table["caption"] = last
+        p.pop()
+
+
+def _iter_table_cell_blocks(c: list):
+    """Yields each cell's block list from a Table AST node in reading order
+    (head rows, then every body's rows, then foot rows) — used to flatten a
+    layout table back into the normal block walk."""
+    _attr, _caption, _columns, head, bodies, foot = c
+    row_groups = [head[1]]
+    for _body_attr, _row_head_columns, head_rows, body_rows in bodies:
+        row_groups.append(head_rows)
+        row_groups.append(body_rows)
+    row_groups.append(foot[1])
+    for rows in row_groups:
+        for row in rows:
+            for cell in row[1]:
+                yield cell[4]
+
+
+def _find_tables_in_blocks(blocks: list) -> list[dict]:
+    found: list[dict] = []
+    for b in blocks:
+        t = b.get("t")
+        if t == "Table":
+            found.append(b)
+        elif t == "BlockQuote":
+            found.extend(_find_tables_in_blocks(b["c"]))
+        elif t == "Div":
+            found.extend(_find_tables_in_blocks(b["c"][1]))
+    return found
+
+
+def _table_passage_text(table: dict) -> str:
+    cells = [
+        cell["text"]
+        for group in ("header", "rows", "footer")
+        for row in table.get(group, [])
+        for cell in row
+        if cell["text"]
+    ]
+    caption = table.get("caption")
+    return " ".join(([caption] if caption else []) + cells)
 
 
 def _walk_blocks(
@@ -788,6 +1050,14 @@ def _walk_blocks(
             text, marks = walker.result()
             if text:
                 out.passages.append(ExtractedPassage(type="blockquote", text=text, marks=marks, align=align))
+            # Tables nested inside the quote aren't inline-flattenable —
+            # surface each as its own structured passage after the quote text
+            # instead of silently dropping it.
+            for nested in _find_tables_in_blocks(c):
+                table = _table_from_block(nested["c"])
+                out.passages.append(
+                    ExtractedPassage(type="table", text=_table_passage_text(table), table=table)
+                )
             i += 1
 
         elif t == "Figure":
@@ -848,9 +1118,18 @@ def _walk_blocks(
             i += 1
 
         elif t == "Table":
+            if _table_attr_is_presentation(c[0]):
+                # Layout table: its cells are ordinary reading content that a
+                # designer arranged in a grid — walk them as normal blocks.
+                for group_rows in _iter_table_cell_blocks(c):
+                    _walk_blocks(group_rows, chapter_dir, out, known_note_ids, align, list_level, list_style, list_start)
+                i += 1
+                continue
             table = _table_from_block(c)
-            text = " ".join(cell["text"] for row in table["rows"] for cell in row)
-            out.passages.append(ExtractedPassage(type="table", text=text, table=table))
+            _absorb_preceding_caption(out, table)
+            out.passages.append(
+                ExtractedPassage(type="table", text=_table_passage_text(table), table=table)
+            )
             i += 1
 
         elif t == "DefinitionList":
@@ -871,8 +1150,12 @@ def _walk_blocks(
             i += 1
 
 
-def extract_passages(body_html: bytes | str, chapter_dir: str = "") -> ExtractionResult:
-    doc, known_note_ids = _convert_to_pandoc_ast(body_html)
+def extract_passages(
+    body_html: bytes | str,
+    chapter_dir: str = "",
+    style_classes: StyleClasses | None = None,
+) -> ExtractionResult:
+    doc, known_note_ids = _convert_to_pandoc_ast(body_html, style_classes)
     out = ExtractionResult()
     _walk_blocks(doc.get("blocks", []), chapter_dir, out, known_note_ids)
     return out

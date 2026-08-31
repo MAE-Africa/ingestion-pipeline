@@ -151,9 +151,9 @@ def write_cover(slug: str, image_bytes: bytes, ext: str) -> str:
 
     with Image.open(BytesIO(image_bytes)) as image:
         image = image.convert("RGB")
-        image.thumbnail((320, 320), Image.Resampling.LANCZOS)
+        image.thumbnail((640, 640), Image.Resampling.LANCZOS)
         thumbnail_buffer = BytesIO()
-        image.save(thumbnail_buffer, format="WEBP", quality=75, method=6)
+        image.save(thumbnail_buffer, format="WEBP", quality=85, method=6)
     _storage_upload(
         f"{_COVER_PREFIX}/{slug}{_THUMBNAIL_SUFFIX}",
         thumbnail_buffer.getvalue(),
